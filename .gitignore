@@ -1,0 +1,9 @@
+*.o
+*.so
+hf_server
+hf_server_unsafe
+hf_client
+hf_bench
+tests/test_lib
+results/
+*.log

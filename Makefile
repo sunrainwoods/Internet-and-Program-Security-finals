@@ -1,0 +1,88 @@
+# HashForge Makefile
+#
+#   make              建出 libhfcommon.so、hf_server（若 server/ 有程式）、hf_client、hf_bench
+#   make lib          只建共用函式庫
+#   make server_unsafe  加 -DHF_UNSAFE，產生移除 lock 的對照版本（E3、E4）
+#   make unittest     跑函式庫單元測試
+#   make test         跑 E1（100 threads 壓測）
+#   make bench        跑 E2（1/2/4/8 礦工），輸出 results/scaling.csv
+#   make clean        清除編譯產物與殘留的 /dev/shm/hashforge_shm
+#
+# 相依套件：sudo apt install build-essential libssl-dev
+
+CC       := gcc
+CSTD     := -std=c11 -D_GNU_SOURCE
+WARN     := -Wall -Wextra
+OPT      ?= -O2 -g
+CFLAGS   := $(CSTD) $(WARN) $(OPT) -Iinclude -pthread
+LDLIBS   := -L. -lhfcommon -Wl,-rpath,'$$ORIGIN' -lcrypto -pthread -lrt
+
+LIB      := libhfcommon.so
+LIB_SRC  := lib/net.c lib/proto.c lib/crc32.c lib/pow.c lib/log.c
+LIB_OBJ  := $(LIB_SRC:.c=.o)
+HEADERS  := $(wildcard include/*.h)
+
+# server/ 由 B、C 負責；還沒有檔案時自動略過
+SERVER_SRC := $(wildcard server/*.c)
+BENCH_SRC  := client/hf_bench.c $(wildcard client/stats.c)
+
+TARGETS := $(LIB) hf_client hf_bench
+ifneq ($(SERVER_SRC),)
+TARGETS += hf_server
+endif
+
+.PHONY: all lib server server_unsafe client unittest test bench clean
+
+all: $(TARGETS)
+	@echo "建置完成：$(TARGETS)"
+ifeq ($(SERVER_SRC),)
+	@echo "（server/ 目前沒有原始碼，略過 hf_server）"
+endif
+
+lib: $(LIB)
+
+# ---------- 共用函式庫 ----------
+lib/%.o: lib/%.c $(HEADERS)
+	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+
+$(LIB): $(LIB_OBJ)
+	$(CC) -shared -o $@ $^ -lcrypto -pthread
+
+# ---------- Server ----------
+server: hf_server
+
+hf_server: $(SERVER_SRC) $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) $(SERVER_SRC) -o $@ $(LDLIBS)
+
+server_unsafe: $(SERVER_SRC) $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) -DHF_UNSAFE $(SERVER_SRC) -o hf_server_unsafe $(LDLIBS)
+
+# ---------- Client ----------
+client: hf_client hf_bench
+
+hf_client: client/hf_client.c $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) client/hf_client.c -o $@ $(LDLIBS)
+
+hf_bench: $(BENCH_SRC) $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) $(BENCH_SRC) -o $@ $(LDLIBS)
+
+# ---------- 測試 ----------
+tests/test_lib: tests/test_lib.c $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) $< -o $@ -L. -lhfcommon -Wl,-rpath,'$$ORIGIN/..' -lcrypto -pthread
+
+unittest: tests/test_lib
+	./tests/test_lib
+
+# E1：需要 server 先在另一個終端機啟動（./hf_server）
+test: hf_bench
+	./hf_bench -h 127.0.0.1 -p 9600 -t 100 -n 10 -d 20
+
+# E2：由 scripts/bench_scaling.sh 自動啟動 / 關閉 server
+bench: all
+	@mkdir -p results
+	@test -x scripts/bench_scaling.sh || { echo "scripts/bench_scaling.sh 尚未建立"; exit 1; }
+	./scripts/bench_scaling.sh > results/scaling.csv
+
+clean:
+	rm -f $(LIB_OBJ) $(LIB) hf_server hf_server_unsafe hf_client hf_bench tests/test_lib
+	rm -f /dev/shm/hashforge_shm
