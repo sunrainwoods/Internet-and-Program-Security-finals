@@ -5,6 +5,8 @@
 #   make server_fake  只用 B 的 server 架構 + 假引擎（不需要 C 的程式），產生 hf_server_fake
 #   make server_unsafe  加 -DHF_UNSAFE，產生移除 lock 的對照版本（E3、E4）
 #   make unittest     跑函式庫單元測試
+#   make servertest   啟動 server 跑整合測試（登入、工作、錯誤狀態碼）
+#   make demo_e7 / demo_e8 / demo_e9   逾時、graceful shutdown、子行程重生
 #   make test         跑 E1（100 threads 壓測）
 #   make bench        跑 E2（1/2/4/8 礦工），輸出 results/scaling.csv
 #   make clean        清除編譯產物與殘留的 /dev/shm/hashforge_shm
@@ -42,7 +44,7 @@ ifneq ($(SERVER_SRC),)
 TARGETS += hf_server
 endif
 
-.PHONY: all lib server server_fake server_unsafe client unittest test bench clean
+.PHONY: all lib server server_fake server_unsafe client unittest servertest demo_e7 demo_e8 demo_e9 test bench clean
 
 all: $(TARGETS)
 	@echo "建置完成：$(TARGETS)"
@@ -92,6 +94,22 @@ tests/test_lib: tests/test_lib.c $(LIB) $(HEADERS)
 unittest: tests/test_lib
 	./tests/test_lib
 
+# B：server 整合測試工具與 E7 / E8 / E9 demo（會自己啟動、關閉 hf_server）
+tests/test_server: tests/test_server.c $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) $< -o $@ -L. -lhfcommon -Wl,-rpath,'$$ORIGIN/..' -lcrypto -pthread
+
+servertest: hf_server tests/test_server
+	sh scripts/test_server.sh
+
+demo_e7: hf_server tests/test_server
+	sh scripts/demo_timeout.sh
+
+demo_e8: hf_server tests/test_server
+	sh scripts/demo_shutdown.sh
+
+demo_e9: hf_server tests/test_server
+	sh scripts/demo_respawn.sh
+
 # E1：需要 server 先在另一個終端機啟動（./hf_server）
 test: hf_bench
 	./hf_bench -h 127.0.0.1 -p 9600 -t 100 -n 10 -d 20
@@ -103,5 +121,5 @@ bench: all
 	./scripts/bench_scaling.sh > results/scaling.csv
 
 clean:
-	rm -f $(LIB_OBJ) $(LIB) hf_server hf_server_unsafe hf_server_fake hf_client hf_bench tests/test_lib
+	rm -f $(LIB_OBJ) $(LIB) hf_server hf_server_unsafe hf_server_fake hf_client hf_bench tests/test_lib tests/test_server
 	rm -f /dev/shm/hashforge_shm

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -139,9 +140,13 @@ static pid_t spawn(int role, int id)
     }
 
     if (pid == 0) {                                   /* ---- 子行程 ---- */
-        char tag[16];
+        char tag[32];                                 /* hf_log_init 只取前 15 字元 */
         snprintf(tag, sizeof(tag), role == HF_ROLE_CONN ? "conn-%d" : "miner-%d", id);
         hf_log_init(tag, g_cfg.log_level);
+        /* 設定 process 名稱，ps / pgrep 看得到是誰（例如 pgrep -x hf-miner-0）*/
+        char pname[32];                               /* 核心只保留前 15 字元 */
+        snprintf(pname, sizeof(pname), role == HF_ROLE_CONN ? "hf-conn-%d" : "hf-miner-%d", id);
+        prctl(PR_SET_NAME, pname, 0, 0, 0);
         if (hf_signals_child() < 0) _exit(1);
 
         hf_shm_t *shm = shm_attach();
