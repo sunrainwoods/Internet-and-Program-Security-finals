@@ -1,0 +1,2 @@
+# 一律用 LF：在 Windows clone 後，.sh / Makefile 若變成 CRLF，在 WSL 會無法執行
+* text=auto eol=lf

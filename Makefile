@@ -2,8 +2,11 @@
 #
 #   make              建出 libhfcommon.so、hf_server（若 server/ 有程式）、hf_client、hf_bench
 #   make lib          只建共用函式庫
+#   make server_fake  只用 B 的 server 架構 + 假引擎（不需要 C 的程式），產生 hf_server_fake
 #   make server_unsafe  加 -DHF_UNSAFE，產生移除 lock 的對照版本（E3、E4）
 #   make unittest     跑函式庫單元測試
+#   make servertest   啟動 server 跑整合測試（登入、工作、錯誤狀態碼）
+#   make demo_e7 / demo_e8 / demo_e9   逾時、graceful shutdown、子行程重生
 #   make test         跑 E1（100 threads 壓測）
 #   make bench        跑 E2（1/2/4/8 礦工），輸出 results/scaling.csv
 #   make clean        清除編譯產物與殘留的 /dev/shm/hashforge_shm
@@ -24,6 +27,16 @@ HEADERS  := $(wildcard include/*.h)
 
 # server/ 由 B、C 負責；還沒有檔案時自動略過
 SERVER_SRC := $(wildcard server/*.c)
+SERVER_HDR := $(wildcard server/*.h)
+B_SRC       := server/main.c server/conn_worker.c server/signals.c
+FAKE_ENGINE := server/fake/engine_fake.c
+# C 的 server/engine.c 還沒完成時，hf_server 暫時連結 fake engine（B 開發用）
+ifeq ($(wildcard server/engine.c),)
+ifneq ($(SERVER_SRC),)
+SERVER_SRC += $(FAKE_ENGINE)
+USING_FAKE := 1
+endif
+endif
 BENCH_SRC  := client/hf_bench.c $(wildcard client/stats.c)
 
 TARGETS := $(LIB) hf_client hf_bench
@@ -31,12 +44,15 @@ ifneq ($(SERVER_SRC),)
 TARGETS += hf_server
 endif
 
-.PHONY: all lib server server_unsafe client unittest test bench clean
+.PHONY: all lib server server_fake server_unsafe client unittest servertest demo_e7 demo_e8 demo_e9 test bench clean
 
 all: $(TARGETS)
 	@echo "建置完成：$(TARGETS)"
 ifeq ($(SERVER_SRC),)
 	@echo "（server/ 目前沒有原始碼，略過 hf_server）"
+endif
+ifdef USING_FAKE
+	@echo "（server/engine.c 尚未完成，hf_server 暫用 fake engine）"
 endif
 
 lib: $(LIB)
@@ -51,10 +67,15 @@ $(LIB): $(LIB_OBJ)
 # ---------- Server ----------
 server: hf_server
 
-hf_server: $(SERVER_SRC) $(LIB) $(HEADERS)
+hf_server: $(SERVER_SRC) $(LIB) $(HEADERS) $(SERVER_HDR)
 	$(CC) $(CFLAGS) $(SERVER_SRC) -o $@ $(LDLIBS)
 
-server_unsafe: $(SERVER_SRC) $(LIB) $(HEADERS)
+# 只有 B 的 server 架構 + fake engine，不受 C 的進度影響
+server_fake: hf_server_fake
+hf_server_fake: $(B_SRC) $(FAKE_ENGINE) $(LIB) $(HEADERS) $(SERVER_HDR)
+	$(CC) $(CFLAGS) $(B_SRC) $(FAKE_ENGINE) -o $@ $(LDLIBS)
+
+server_unsafe: $(SERVER_SRC) $(LIB) $(HEADERS) $(SERVER_HDR)
 	$(CC) $(CFLAGS) -DHF_UNSAFE $(SERVER_SRC) -o hf_server_unsafe $(LDLIBS)
 
 # ---------- Client ----------
@@ -73,6 +94,22 @@ tests/test_lib: tests/test_lib.c $(LIB) $(HEADERS)
 unittest: tests/test_lib
 	./tests/test_lib
 
+# B：server 整合測試工具與 E7 / E8 / E9 demo（會自己啟動、關閉 hf_server）
+tests/test_server: tests/test_server.c $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) $< -o $@ -L. -lhfcommon -Wl,-rpath,'$$ORIGIN/..' -lcrypto -pthread
+
+servertest: hf_server tests/test_server
+	sh scripts/test_server.sh
+
+demo_e7: hf_server tests/test_server
+	sh scripts/demo_timeout.sh
+
+demo_e8: hf_server tests/test_server
+	sh scripts/demo_shutdown.sh
+
+demo_e9: hf_server tests/test_server
+	sh scripts/demo_respawn.sh
+
 # E1：需要 server 先在另一個終端機啟動（./hf_server）
 test: hf_bench
 	./hf_bench -h 127.0.0.1 -p 9600 -t 100 -n 10 -d 20
@@ -84,5 +121,5 @@ bench: all
 	./scripts/bench_scaling.sh > results/scaling.csv
 
 clean:
-	rm -f $(LIB_OBJ) $(LIB) hf_server hf_server_unsafe hf_client hf_bench tests/test_lib
+	rm -f $(LIB_OBJ) $(LIB) hf_server hf_server_unsafe hf_server_fake hf_client hf_bench tests/test_lib tests/test_server
 	rm -f /dev/shm/hashforge_shm

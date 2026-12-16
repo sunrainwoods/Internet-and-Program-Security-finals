@@ -2,8 +2,10 @@
 *.so
 hf_server
 hf_server_unsafe
+hf_server_fake
 hf_client
 hf_bench
 tests/test_lib
+tests/test_server
 results/
 *.log
