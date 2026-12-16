@@ -227,6 +227,11 @@ static int reap_children(int stopping)
         int64_t now = now_ms();
         c->respawn_at = (now - c->spawned_ms < 1000) ? now + 1000 : now;
         hf_log(HF_LOG_WARN, "%s #%d（pid %d）意外結束：%s → 重生", name, id, (int)pid, why);
+
+        /* 連線 worker 可能死在 engine_submit 之後、engine_release 之前：
+         * 它的工作沒人會再等，請引擎釋放格子並讓礦工停手。
+         * 必須在 waitpid 之後、重生之前呼叫，pid 才不會被新的 process 重複使用。 */
+        if (role == HF_ROLE_CONN) engine_cleanup_owner(pid);
     }
     return reaped;
 }

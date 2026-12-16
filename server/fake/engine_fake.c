@@ -157,6 +157,12 @@ void engine_release(int slot)
     g_job.used = 0;
 }
 
+void engine_cleanup_owner(pid_t owner_pid)
+{
+    /* fake engine 的工作存在連線 worker 自己的記憶體裡，process 死掉就一起消失，不用清理 */
+    (void)owner_pid;
+}
+
 void miner_main(int miner_id)
 {
     while (!g_shm->shutting_down) {
