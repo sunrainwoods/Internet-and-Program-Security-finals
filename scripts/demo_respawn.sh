@@ -42,13 +42,19 @@ elif grep -q "清理孤兒工作" "$LOG"; then
 else
     echo "FAIL 沒有清理孤兒工作"; RC=1
 fi
+# 被殺的 worker 來不及把 active_conns 減回去，master 要代為修正；client 也已斷線，所以應該回到 0
+LAST=$(grep "\[master\] conns=" "$LOG" | tail -1)
+case "$LAST" in
+    *"conns=0 "*) echo "PASS active_conns 已修正為 0：$(grep 'active_conns 已修正' "$LOG" | tail -1 | sed 's/.*\] //')" ;;
+    *) echo "FAIL active_conns 沒有歸零：$LAST"; RC=1 ;;
+esac
 
 echo "== 重生後系統仍可服務"
 $TEST -p "$PORT" solve || RC=1
 $TEST -p "$PORT" stats
 
 echo "== master log"
-grep -E "意外結束|已重生|清理孤兒工作" "$LOG"
+grep -E "意外結束|已重生|清理孤兒工作|active_conns 已修正" "$LOG"
 
 stop_server
 [ $RC -eq 0 ] && echo "E9 通過" || echo "E9 失敗"
