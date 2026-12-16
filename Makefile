@@ -39,7 +39,10 @@ SERVER_SRC += $(FAKE_ENGINE)
 USING_FAKE := 1
 endif
 endif
-BENCH_SRC  := client/hf_bench.c $(wildcard client/stats.c)
+# Client（A）：session.c 是 hf_client 與 hf_bench 共用的連線 / 登入 / 請求封裝
+CLIENT_COMMON := client/session.c
+CLIENT_HDR    := $(wildcard client/*.h)
+BENCH_SRC     := client/hf_bench.c client/stats.c
 
 TARGETS := $(LIB) hf_client hf_bench
 ifneq ($(SERVER_SRC),)
@@ -83,11 +86,11 @@ server_unsafe: $(SERVER_SRC) $(LIB) $(HEADERS) $(SERVER_HDR)
 # ---------- Client ----------
 client: hf_client hf_bench
 
-hf_client: client/hf_client.c $(LIB) $(HEADERS)
-	$(CC) $(CFLAGS) client/hf_client.c -o $@ $(LDLIBS)
+hf_client: client/hf_client.c $(CLIENT_COMMON) $(CLIENT_HDR) $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) client/hf_client.c $(CLIENT_COMMON) -o $@ $(LDLIBS)
 
-hf_bench: $(BENCH_SRC) $(LIB) $(HEADERS)
-	$(CC) $(CFLAGS) $(BENCH_SRC) -o $@ $(LDLIBS)
+hf_bench: $(BENCH_SRC) $(CLIENT_COMMON) $(CLIENT_HDR) $(LIB) $(HEADERS)
+	$(CC) $(CFLAGS) $(BENCH_SRC) $(CLIENT_COMMON) -o $@ $(LDLIBS)
 
 # ---------- 測試 ----------
 tests/test_lib: tests/test_lib.c $(LIB) $(HEADERS)
