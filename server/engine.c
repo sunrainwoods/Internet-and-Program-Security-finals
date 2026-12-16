@@ -11,6 +11,7 @@
 #include <semaphore.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "engine.h"
 #include "engine_internal.h"
@@ -68,6 +69,7 @@ int engine_submit(const uint8_t *data, uint16_t len, uint8_t difficulty, int *ou
 
     drain_sem(&job->done);
     job->job_id       = ++shm->next_job_id;
+    job->owner_pid    = getpid();
     job->difficulty   = difficulty;
     job->data_len     = len;
     memcpy(job->data, data, len);
@@ -172,10 +174,40 @@ void engine_release(int slot)
         job->state = JOB_CANCELLED;
     }
     job->generation++;
-    job->state  = JOB_FREE;
-    job->winner = -1;
+    job->state     = JOB_FREE;
+    job->owner_pid = 0;
+    job->winner    = -1;
     drain_sem(&job->done);
 
     hf_robust_unlock(&job->lock);
+    hf_robust_unlock(&shm->table_lock);
+}
+
+void engine_cleanup_owner(pid_t owner_pid)
+{
+    hf_shm_t *shm = shm_attach();
+    if (!shm || owner_pid <= 0) return;
+
+    /* 遵守 table_lock → job.lock 順序 */
+    hf_robust_lock(&shm->table_lock);
+
+    for (int i = 0; i < MAX_JOBS; i++) {
+        hf_job_t *job = &shm->jobs[i];
+        hf_robust_lock(&job->lock);
+        if (job->state != JOB_FREE && job->owner_pid == owner_pid) {
+            hf_log(HF_LOG_WARN,
+                   "清理孤兒工作：slot %d（job %u，原 owner pid %d，狀態 %d）",
+                   i, job->job_id, (int)owner_pid, job->state);
+            job->state     = JOB_CANCELLED;
+            job->generation++;
+            __sync_synchronize();
+            job->state     = JOB_FREE;
+            job->owner_pid = 0;
+            job->winner    = -1;
+            drain_sem(&job->done);
+        }
+        hf_robust_unlock(&job->lock);
+    }
+
     hf_robust_unlock(&shm->table_lock);
 }
