@@ -35,6 +35,7 @@ typedef struct {
     uint32_t        generation;      /* 格子每重用一次 +1，避免礦工誤用舊工作 */
     int             state;           /* enum job_state */
     uint32_t        job_id;
+    pid_t           owner_pid;       /* 提交此工作的連線 worker pid，供異常崩潰時清理孤兒工作 */
     uint8_t         difficulty;
     uint16_t        data_len;
     uint8_t         data[MAX_DATA];

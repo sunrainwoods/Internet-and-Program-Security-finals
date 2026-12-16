@@ -7,6 +7,7 @@
 #define HF_ENGINE_H
 
 #include <stdint.h>
+#include <sys/types.h>
 #include "hf_shm.h"
 #include "hf_proto.h"   /* hf_job_result_t、HF_ST_* */
 
@@ -36,6 +37,10 @@ int  engine_wait(int slot, int timeout_ms, hf_job_result_t *out);
 
 /* 釋放格子（generation++，state = FREE）。engine_wait 之後一定要呼叫 */
 void engine_release(int slot);
+
+/* 清理指定連線 worker 留下的孤兒工作：將其擁有的非 FREE 格子設為 JOB_FREE 並 generation++
+ * （讓仍在算該工作的礦工立刻停手）。由 master 在 waitpid 回收死掉的連線 worker 之後、重生之前呼叫。 */
+void engine_cleanup_owner(pid_t owner_pid);
 
 /* 礦工 process 的主迴圈，直到 shm->shutting_down 才 return。
  * 約定：master 關閉時會先設 shutting_down = 1，再鎖 table_lock 並 pthread_cond_broadcast(work_cv)

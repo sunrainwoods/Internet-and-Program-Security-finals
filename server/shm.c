@@ -110,6 +110,7 @@ int shm_create(void)
             goto fail_jobs;
         }
         job->state      = JOB_FREE;
+        job->owner_pid  = 0;
         job->generation = 0;
         job->winner     = -1;
         inited_jobs = i + 1;

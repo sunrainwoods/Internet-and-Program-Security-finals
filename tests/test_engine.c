@@ -164,7 +164,37 @@ static int run_unit_tests(void)
     CHECK("SIGKILL 礦工後其餘礦工正常解出",
           st == HF_ST_OK && verify_result(msg3, (uint16_t)(sizeof(msg3) - 1), 16, &res));
 
-    /* 6. 關閉與清理 shared memory */
+    /* 6. 孤兒工作清理測試（模擬連線 worker 提交後意外死亡，未呼叫 engine_release）*/
+    pid_t orphan_pid = fork();
+    if (orphan_pid == 0) {
+        int oslot = -1;
+        const uint8_t omsg[] = "orphan-job-data";
+        int ost = engine_submit(omsg, (uint16_t)(sizeof(omsg) - 1), 32, &oslot);
+        _exit(ost == HF_ST_OK ? 0 : 1);   /* 故意不呼叫 engine_release 就結束 */
+    }
+    int ost_w = 0;
+    waitpid(orphan_pid, &ost_w, 0);
+    CHECK("模擬連線 worker 提交後死亡（未釋放格子）", WIFEXITED(ost_w) && WEXITSTATUS(ost_w) == 0);
+
+    int oslot = -1;
+    uint32_t gen_before = 0;
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (shm->jobs[i].state != JOB_FREE && shm->jobs[i].owner_pid == orphan_pid) {
+            oslot = i;
+            gen_before = shm->jobs[i].generation;
+            break;
+        }
+    }
+    CHECK("孤兒工作有正確記錄 owner_pid 且仍佔用格子", oslot >= 0);
+
+    engine_cleanup_owner(orphan_pid);
+    CHECK("engine_cleanup_owner 釋放格子為 JOB_FREE、清零 owner_pid 並遞增 generation",
+          oslot >= 0 &&
+          shm->jobs[oslot].state == JOB_FREE &&
+          shm->jobs[oslot].owner_pid == 0 &&
+          shm->jobs[oslot].generation == gen_before + 1);
+
+    /* 7. 關閉與清理 shared memory */
     stop_miners(shm, 4, miners);
     shm_destroy();
     struct stat sb;
