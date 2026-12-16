@@ -7,5 +7,7 @@ hf_client
 hf_bench
 tests/test_lib
 tests/test_server
+tests/test_engine
+tests/test_engine_unsafe
 results/
 *.log

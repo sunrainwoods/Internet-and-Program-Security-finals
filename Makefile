@@ -5,6 +5,8 @@
 #   make server_fake  只用 B 的 server 架構 + 假引擎（不需要 C 的程式），產生 hf_server_fake
 #   make server_unsafe  加 -DHF_UNSAFE，產生移除 lock 的對照版本（E3、E4）
 #   make unittest     跑函式庫單元測試
+#   make enginetest   跑 C 的挖礦引擎與 IPC 獨立測試（不經網路）
+#   make demo_unsafe  跑 E3、E4（safe vs -DHF_UNSAFE 對照實驗）
 #   make servertest   啟動 server 跑整合測試（登入、工作、錯誤狀態碼）
 #   make demo_e7 / demo_e8 / demo_e9   逾時、graceful shutdown、子行程重生
 #   make test         跑 E1（100 threads 壓測）
@@ -44,7 +46,7 @@ ifneq ($(SERVER_SRC),)
 TARGETS += hf_server
 endif
 
-.PHONY: all lib server server_fake server_unsafe client unittest servertest demo_e7 demo_e8 demo_e9 test bench clean
+.PHONY: all lib server server_fake server_unsafe client unittest enginetest demo_unsafe servertest demo_e7 demo_e8 demo_e9 test bench clean
 
 all: $(TARGETS)
 	@echo "建置完成：$(TARGETS)"
@@ -94,6 +96,20 @@ tests/test_lib: tests/test_lib.c $(LIB) $(HEADERS)
 unittest: tests/test_lib
 	./tests/test_lib
 
+# C：挖礦引擎獨立測試與 E3 / E4 對照實驗
+C_SRC := server/shm.c server/engine.c server/miner.c
+tests/test_engine: tests/test_engine.c $(C_SRC) $(LIB) $(HEADERS) $(SERVER_HDR)
+	$(CC) $(CFLAGS) tests/test_engine.c $(C_SRC) -o $@ -L. -lhfcommon -Wl,-rpath,'$$ORIGIN/..' -lcrypto -pthread -lrt
+
+tests/test_engine_unsafe: tests/test_engine.c $(C_SRC) $(LIB) $(HEADERS) $(SERVER_HDR)
+	$(CC) $(CFLAGS) -DHF_UNSAFE tests/test_engine.c $(C_SRC) -o $@ -L. -lhfcommon -Wl,-rpath,'$$ORIGIN/..' -lcrypto -pthread -lrt
+
+enginetest: tests/test_engine
+	./tests/test_engine
+
+demo_unsafe: tests/test_engine tests/test_engine_unsafe
+	sh scripts/demo_unsafe.sh
+
 # B：server 整合測試工具與 E7 / E8 / E9 demo（會自己啟動、關閉 hf_server）
 tests/test_server: tests/test_server.c $(LIB) $(HEADERS)
 	$(CC) $(CFLAGS) $< -o $@ -L. -lhfcommon -Wl,-rpath,'$$ORIGIN/..' -lcrypto -pthread
@@ -114,12 +130,12 @@ demo_e9: hf_server tests/test_server
 test: hf_bench
 	./hf_bench -h 127.0.0.1 -p 9600 -t 100 -n 10 -d 20
 
-# E2：由 scripts/bench_scaling.sh 自動啟動 / 關閉 server
-bench: all
+# E2：由 scripts/bench_scaling.sh 自動跑 1 / 2 / 4 / 8 礦工並輸出 CSV
+bench: all tests/test_engine
 	@mkdir -p results
-	@test -x scripts/bench_scaling.sh || { echo "scripts/bench_scaling.sh 尚未建立"; exit 1; }
-	./scripts/bench_scaling.sh > results/scaling.csv
+	sh scripts/bench_scaling.sh > results/scaling.csv
+	@cat results/scaling.csv
 
 clean:
-	rm -f $(LIB_OBJ) $(LIB) hf_server hf_server_unsafe hf_server_fake hf_client hf_bench tests/test_lib tests/test_server
+	rm -f $(LIB_OBJ) $(LIB) hf_server hf_server_unsafe hf_server_fake hf_client hf_bench tests/test_lib tests/test_server tests/test_engine tests/test_engine_unsafe
 	rm -f /dev/shm/hashforge_shm
