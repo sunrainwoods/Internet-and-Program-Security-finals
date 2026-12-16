@@ -18,11 +18,14 @@ fi
 echo "============================================================"
 echo "E3：臨界區 #1（領取 nonce 區段）有鎖 vs 無鎖對照（4 礦工，6 筆，diff=20）"
 echo "============================================================"
-echo "[SAFE]   $($SAFE e3 4 6 20 2>/dev/null)"
-echo "[UNSAFE] $($UNSAFE e3 4 6 20 2>/dev/null)"
-echo ""
-echo "說明：UNSAFE 版本少了 job.lock，多個礦工會同時讀到相同的 next_nonce，"
-echo "      重複計算同一段區間，因此 total_hashes 會明顯高於 SAFE 版本。"
+E3_SAFE_LOG=results/e3_safe.log
+E3_UNSAFE_LOG=results/e3_unsafe.log
+echo "[SAFE]   $($SAFE e3 4 6 20 2>"$E3_SAFE_LOG")"
+echo "[UNSAFE] $($UNSAFE e3 4 6 20 2>"$E3_UNSAFE_LOG")"
+DUP_SAFE=$(grep -c "DUP-CHUNK" "$E3_SAFE_LOG" || true)
+DUP_UNSAFE=$(grep -c "DUP-CHUNK" "$E3_UNSAFE_LOG" || true)
+echo "重複領取 nonce 區段次數：SAFE=$DUP_SAFE 次 vs UNSAFE=$DUP_UNSAFE 次（log：$E3_UNSAFE_LOG）"
+grep "DUP-CHUNK" "$E3_UNSAFE_LOG" | head -n 8 || true
 echo ""
 
 echo "============================================================"

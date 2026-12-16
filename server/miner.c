@@ -132,12 +132,22 @@ void miner_main(int miner_id)
         }
         memcpy(my_data, job->data, my_len);
         start_nonce = job->next_nonce;
-        unsafe_delay_us(50);
+        unsafe_delay_us(200);
+        uint64_t cur_next = job->next_nonce;
+        if (cur_next > start_nonce) {
+            hf_log(HF_LOG_WARN,
+                   "[UNSAFE][DUP-CHUNK] job %u miner #%d 重複領取 nonce 區段 [%llu, %llu)（目前 next_nonce=%llu）",
+                   my_job_id, miner_id,
+                   (unsigned long long)start_nonce,
+                   (unsigned long long)(start_nonce + CHUNK_SIZE),
+                   (unsigned long long)cur_next);
+        }
         job->next_nonce = start_nonce + CHUNK_SIZE;
 #endif
 
         /* ---------- 計算 SHA-256（絕對不持有任何鎖）---------- */
         uint64_t tried       = 0;
+        uint64_t flushed     = 0;
         uint8_t  hash[32];
         int      found       = 0;
         uint64_t found_nonce = 0;
@@ -153,10 +163,15 @@ void miner_main(int miner_id)
                 break;
             }
 
-            /* 每算 4096 個 nonce 檢查一次：別人得標、逾時或正在關閉就提早停手 */
+            /* 每算 4096 個 nonce 即時回報部分 hashes_tried，並檢查是否應提早停手 */
             if ((tried & 4095u) == 0) {
                 if (miner_id >= 0 && miner_id < MAX_MINERS) {
                     shm->miner_heartbeat[miner_id] = time(NULL);
+                }
+                if (job->generation == my_gen) {
+                    uint64_t delta = tried - flushed;
+                    __atomic_fetch_add(&job->hashes_tried, delta, __ATOMIC_RELAXED);
+                    flushed = tried;
                 }
                 if (shm->shutting_down || job->generation != my_gen || job->state != JOB_RUNNING) {
                     break;
@@ -164,12 +179,15 @@ void miner_main(int miner_id)
             }
         }
 
-        /* ---------- 臨界區 #2：回報算力與宣告得標 ---------- */
+        /* ---------- 臨界區 #2：回報剩餘算力與宣告得標 ---------- */
+        uint64_t rem_hashes = tried - flushed;
 #ifndef HF_UNSAFE
         hf_robust_lock(&job->lock);
         int won = 0;
         if (job->generation == my_gen) {
-            job->hashes_tried += tried;
+            if (rem_hashes > 0) {
+                __atomic_fetch_add(&job->hashes_tried, rem_hashes, __ATOMIC_RELAXED);
+            }
             if (found && job->state == JOB_RUNNING) {
                 job->state  = JOB_SOLVED;
                 job->nonce  = found_nonce;
@@ -193,9 +211,11 @@ void miner_main(int miner_id)
         /* HF_UNSAFE（E4）：移除 job.lock，check-then-act 可能產生多個得標者 */
         int won = 0;
         if (job->generation == my_gen) {
-            job->hashes_tried += tried;
+            if (rem_hashes > 0) {
+                __atomic_fetch_add(&job->hashes_tried, rem_hashes, __ATOMIC_RELAXED);
+            }
             if (found && job->state == JOB_RUNNING) {
-                unsafe_delay_us(200);
+                unsafe_delay_us(1000);
                 int prev_winner = job->winner;
                 if (prev_winner >= 0 && prev_winner != miner_id) {
                     hf_log(HF_LOG_WARN,
