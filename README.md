@@ -16,7 +16,7 @@ hash = SHA256( data ‖ nonce )        合格條件：hash 的前 difficulty 個
 |---|---|---|---|---|
 | 林哲丞（112820019） | **A：協定、函式庫、Client** | 自訂協定、`libhfcommon.so`（socket、封包、CRC32、XOR、SHA-256/PoW、log）、`hf_client`、`hf_bench`、Makefile 骨架 | `include/hf_*.h`、`lib/*`、`client/*`、`tests/test_lib.c`、`docs/PROTOCOL.md` | E1、E5、E6、E10 |
 | ＿＿＿ | **B：Server 架構** | Master、prefork 連線 workers、登入流程、SIGCHLD 重生、graceful shutdown、timeout、heartbeat | `server/main.c`、`server/conn_worker.c`、`server/signals.c`、`tests/test_server.c`、`scripts/demo_*.sh` | E7、E8、E9 |
-| ＿＿＿ | **C：挖礦引擎與 IPC** | Shared memory 與同步物件、nonce 區段分配、得標宣告、礦工主迴圈、robust mutex、unsafe 對照版本 | `server/engine.c`、`server/miner.c`、`server/shm.c`、`include/hf_shm.h`、`tests/test_engine.c` | E2、E3、E4 |
+| 陳昱霖(112820030) | **C：挖礦引擎與 IPC** | Shared memory 與同步物件、nonce 區段分配、得標宣告、礦工主迴圈、robust mutex、unsafe 對照版本 | `server/engine.c`、`server/miner.c`、`server/shm.c`、`include/hf_shm.h`、`tests/test_engine.c` | E2、E3、E4 |
 
 ---
 
