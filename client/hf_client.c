@@ -36,31 +36,49 @@
 
 static hf_session_t    g_sess;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* 主執行緒和 heartbeat 共用連線 */
-static volatile int    g_running = 1;
+static volatile sig_atomic_t g_running = 1;
 static int             g_heartbeat_s = 20;
 static int             g_no_login = 0;
 static uint64_t        g_last_io_us;                            /* 最後一次成功和 server 交談的時間 */
 
 /* ---------- 連線維持 ---------- */
 
-/* 呼叫前必須持有 g_lock。連線已斷時自動重連（不限次數，直到成功或程式結束）*/
+/* 可中斷的重連：每次失敗後等 1、2、4、8…秒（上限 8 秒），等待期間每 0.1 秒檢查 g_running，
+ * 使用者輸入 quit 或按 Ctrl+C 時能立刻停止，不會卡在無限重連裡 */
+static int client_reconnect(void)
+{
+    int delay = 1;
+    for (int tries = 1; g_running; tries++) {
+        int rc = g_no_login ? hf_sess_connect(&g_sess) : hf_sess_open(&g_sess);
+        if (rc == HF_ST_OK) return 0;
+        if (rc == HF_ST_AUTH_FAILED) {
+            printf("[client] 重新登入被拒（AUTH_FAILED），停止重連\n");
+            return -1;
+        }
+        printf("[client] 重新連線失敗（第 %d 次）：%s，%d 秒後重試（輸入 quit 或按 Ctrl+C 結束）\n",
+               tries, hf_sess_strerror(rc), delay);
+        for (int i = 0; i < delay * 10 && g_running; i++) usleep(100 * 1000);
+        if (delay < 8) delay *= 2;
+    }
+    return -1;
+}
+
+/* 呼叫前必須持有 g_lock。連線已斷時自動重連，直到成功或程式要結束 */
 static int ensure_connected(void)
 {
     if (g_sess.fd >= 0) return 0;
     printf("\n[client] 與 server 的連線中斷，開始自動重連…\n");
-    fflush(stdout);
-    int rc;
-    if (g_no_login) {
-        rc = hf_sess_connect(&g_sess);
-        while (rc != HF_ST_OK && g_running) { sleep(1); rc = hf_sess_connect(&g_sess); }
-    } else {
-        rc = hf_sess_reconnect(&g_sess, 0);
-    }
-    if (rc == HF_ST_OK) {
-        printf("[client] 已重新連上 server%s\n", g_no_login ? "" : "，並完成登入");
-        g_last_io_us = hf_now_us();
-    }
-    return rc == HF_ST_OK ? 0 : -1;
+    if (client_reconnect() != 0) return -1;
+    printf("[client] 已重新連上 server%s\n", g_no_login ? "" : "，並完成登入");
+    g_last_io_us = hf_now_us();
+    return 0;
+}
+
+/* 互動模式的 Ctrl+C：只設旗標（async-signal-safe），讓重連迴圈和主迴圈自己結束 */
+static void on_sigint(int sig)
+{
+    (void)sig;
+    g_running = 0;
 }
 
 /* Heartbeat：閒置超過間隔就送 PING。PING 失敗代表斷線 → 自動重連（E10）*/
@@ -250,7 +268,13 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    /* 互動模式 */
+    /* 互動模式：Ctrl+C 不設 SA_RESTART，讓阻塞中的 fgets 被打斷、程式正常收尾 */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+
     pthread_t hb;
     int hb_started = 0;
     if (g_heartbeat_s > 0 && pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0) {
@@ -260,7 +284,7 @@ int main(int argc, char **argv)
     puts("輸入 help 查看指令");
 
     char line[512];
-    for (;;) {
+    while (g_running) {
         printf("hf> ");
         fflush(stdout);
         if (!fgets(line, sizeof(line), stdin)) break;
@@ -271,6 +295,7 @@ int main(int argc, char **argv)
             args[n++] = tok;
         if (run_command(n, args)) break;
     }
+    if (!g_running) puts("\n[client] 收到 Ctrl+C，結束");
 
     g_running = 0;
     if (hb_started) pthread_join(hb, NULL);
