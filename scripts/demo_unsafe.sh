@@ -1,0 +1,39 @@
+#!/bin/sh
+# demo_unsafe.sh — E3、E4：有鎖（safe）vs 無鎖（-DHF_UNSAFE）對照實驗（負責人：C）
+#
+# E3：移除臨界區 #1 的 job.lock → 多個礦工領取重複 nonce 區段，總雜湊次數明顯增加
+# E4：移除臨界區 #2 的 job.lock → 低難度工作出現兩位以上礦工重複宣告得標
+set -e
+cd "$(dirname "$0")/.."
+mkdir -p results
+
+SAFE=./tests/test_engine
+UNSAFE=./tests/test_engine_unsafe
+
+if [ ! -x "$SAFE" ] || [ ! -x "$UNSAFE" ]; then
+    echo "找不到測試程式，請先執行 make tests/test_engine tests/test_engine_unsafe"
+    exit 1
+fi
+
+echo "============================================================"
+echo "E3：臨界區 #1（領取 nonce 區段）有鎖 vs 無鎖對照（4 礦工，6 筆，diff=20）"
+echo "============================================================"
+echo "[SAFE]   $($SAFE e3 4 6 20 2>/dev/null)"
+echo "[UNSAFE] $($UNSAFE e3 4 6 20 2>/dev/null)"
+echo ""
+echo "說明：UNSAFE 版本少了 job.lock，多個礦工會同時讀到相同的 next_nonce，"
+echo "      重複計算同一段區間，因此 total_hashes 會明顯高於 SAFE 版本。"
+echo ""
+
+echo "============================================================"
+echo "E4：臨界區 #2（宣告得標）有鎖 vs 無鎖對照（4 礦工，20 筆，diff=8）"
+echo "============================================================"
+LOG=results/e4_unsafe.log
+echo "--- SAFE 版本 ---"
+$SAFE e4 4 20 8
+echo ""
+echo "--- UNSAFE 版本（log 存於 $LOG）---"
+$UNSAFE e4 4 20 8 2>"$LOG"
+DW=$(grep -c "DOUBLE-WINNER" "$LOG" || true)
+echo "偵測到重複得標（DOUBLE-WINNER）次數：$DW"
+grep "DOUBLE-WINNER" "$LOG" | head -n 10 || true
