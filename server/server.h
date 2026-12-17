@@ -53,6 +53,11 @@ int hf_should_stop(const hf_shm_t *shm);
 int  hf_users_load(const char *path);
 void hf_conn_worker_main(int worker_id, int listen_fd, hf_shm_t *shm,
                          const hf_server_cfg_t *cfg);
+/* master 在 fork 之前呼叫：建立 n 格「這個 worker 是否正在服務連線」旗標（B 自用，不在 hf_shm_t 內）*/
+int  hf_conn_slots_init(int n);
+/* master 回收意外結束的連線 worker 後呼叫：若它死前正持有連線，把 active_conns 減回來。
+ * 回傳 1 = 有修正，0 = 不需要 */
+int  hf_conn_slot_reclaim(hf_shm_t *shm, int worker_id);
 
 /* ---------- 統計鎖 ---------- */
 /* stats.lock 若有設 ROBUST，持有者崩潰時會拿到 EOWNERDEAD；這裡統一處理 */

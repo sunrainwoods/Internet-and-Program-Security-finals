@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -37,6 +38,13 @@ typedef struct {
 
 static hf_user_t g_users[HF_MAX_USERS];
 static int       g_num_users;
+
+/* 每個連線 worker 一格：1 = 正在服務一條連線（已計入 active_conns）。
+ * master 在 fork 前用 MAP_SHARED 匿名映射建立，所有子行程共用；
+ * 只在持有 stats.lock 時讀寫，所以和 active_conns 永遠一致。
+ * worker 被 kill -9 時來不及把 active_conns 減回去，master 回收它之後靠這一格修正。 */
+static volatile uint8_t *g_conn_busy;
+static int               g_conn_busy_n;
 
 int hf_users_load(const char *path)
 {
@@ -393,6 +401,32 @@ static void serve_client(hf_conn_t *c)
     }
 }
 
+int hf_conn_slots_init(int n)
+{
+    void *p = mmap(NULL, (size_t)n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        hf_log_errno("mmap(conn slots)");
+        return -1;
+    }
+    g_conn_busy   = p;                 /* 匿名映射保證初始為 0 */
+    g_conn_busy_n = n;
+    return 0;
+}
+
+int hf_conn_slot_reclaim(hf_shm_t *shm, int worker_id)
+{
+    if (worker_id < 0 || worker_id >= g_conn_busy_n) return 0;
+    int fixed = 0;
+    hf_stats_lock(shm);                /* 若死者正持有 stats.lock，robust mutex 會回 EOWNERDEAD 並在這裡恢復 */
+    if (g_conn_busy[worker_id]) {
+        g_conn_busy[worker_id] = 0;
+        if (shm->stats.active_conns > 0) shm->stats.active_conns--;
+        fixed = 1;
+    }
+    hf_stats_unlock(shm);
+    return fixed;
+}
+
 void hf_conn_worker_main(int worker_id, int listen_fd, hf_shm_t *shm,
                          const hf_server_cfg_t *cfg)
 {
@@ -428,14 +462,17 @@ void hf_conn_worker_main(int worker_id, int listen_fd, hf_shm_t *shm,
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));   /* 小封包一問一答，關掉 Nagle */
         hf_set_timeout(fd, HF_PACKET_TIMEOUT_MS);                        /* send 最多卡 5 秒 */
 
+        /* active_conns 與 busy 旗標在同一把鎖內一起改，master 修正時才不會看到不一致的狀態 */
         hf_stats_lock(shm);
         shm->stats.active_conns++;
+        if (worker_id < g_conn_busy_n) g_conn_busy[worker_id] = 1;
         hf_stats_unlock(shm);
         hf_log(HF_LOG_DEBUG, "[%s] 連線建立", c.peer);
 
         serve_client(&c);
 
         hf_stats_lock(shm);
+        if (worker_id < g_conn_busy_n) g_conn_busy[worker_id] = 0;
         if (shm->stats.active_conns > 0) shm->stats.active_conns--;
         hf_stats_unlock(shm);
         close(fd);
