@@ -142,9 +142,9 @@ Master 主迴圈每 200 ms（或被 `SIGCHLD` 打斷時）以 `waitpid(-1, WNOHA
 
 **(b) 壓測進行中按 Ctrl+C（題目要求的情境）**：左邊 `./hf_server -m 4`，右邊 `./hf_bench -t 50 -n 10 -d 22 -o results/e8_bench.csv`，壓測進行約 7 秒、已完成 29 筆工作時在 server 端按 Ctrl+C。
 
-![E8 壓測中按 Ctrl+C（1）](images/e8_shutdown_bench_1.webp)
+![E8 壓測中按 Ctrl+C（1）](images/e8_shutdown_bench_1.png)
 
-![E8 壓測中按 Ctrl+C（2）](images/e8_shutdown_bench_2.webp)
+![E8 壓測中按 Ctrl+C（2）](images/e8_shutdown_bench_2.png)
 
 | 檢查項目 | 結果 |
 |---|---|
