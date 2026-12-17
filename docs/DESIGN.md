@@ -108,40 +108,68 @@ Master 主迴圈每 200 ms（或被 `SIGCHLD` 打斷時）以 `waitpid(-1, WNOHA
 
 ### 3.7 實驗結果（E7、E8、E9）
 
-測試環境：WSL2 Ubuntu 24.04，16 個礦工、128 個連線 worker（預設值）。三個實驗都有自動化腳本，輸出 `PASS`／`FAIL`，log 存在 `results/`。
+測試環境：WSL2 Ubuntu 24.04；除特別註明外為預設值 16 個礦工、128 個連線 worker。三個實驗都有自動化腳本，輸出 `PASS`／`FAIL`，log 存在 `results/`。
 
 #### E7：工作逾時（`make demo_e7`）
 
 送出 `difficulty = 32`（期望約需 2³² 次雜湊，幾乎不可能在期限內解出）、`timeout = 3000 ms` 的工作：
 
-| 時間點 | master 每秒統計（hashes/s） | 說明 |
+![E7 工作逾時](images/e7_timeout.png)
+
+| master 每秒統計 | hashes/s | 說明 |
 |---|---:|---|
-| 工作進行中 | 33.69 M → 34.10 M | 16 個礦工全速計算 |
-| 3.00 秒 | — | client 收到 `TIMEOUT` |
-| 逾時後 1 秒內 | 32.30 M（該秒內大部分時間仍在計算） | 礦工於下一個檢查點（每 4096 次）發現工作已逾時 |
-| 逾時後 2 秒 | **0.00 M** | 所有礦工已停手 |
+| 18:53:26.733 | 21.28 M | 16 個礦工全速計算 |
+| 18:53:27.742 | 21.24 M | 仍在計算 |
+| （第 3.00 秒） | — | client 收到 `TIMEOUT` |
+| 18:53:28.745 | 20.21 M | 這一秒內大部分時間工作仍在進行；`timeout` 計數變為 1 |
+| 18:53:29.752 | **0.00 M** | 礦工於下一個檢查點（每 4096 次）發現工作已結束，全部停手 |
 
 **結論**：逾時判定精準（3.00 秒），且逾時的工作不會繼續浪費 CPU。
 
-#### E8：Graceful Shutdown（`make demo_e8`）
+#### E8：Graceful Shutdown
 
-server 有 144 個子行程（128 連線 worker + 16 礦工），送出一個 `difficulty = 31` 的工作，2 秒後對 master 送 `SIGINT`：
+**(a) 自動 demo（`make demo_e8`）**：server 有 144 個子行程（128 連線 worker + 16 礦工），送出一個 `difficulty = 31` 的工作，2 秒後對 master 送 `SIGINT`。
+
+![E8 自動 demo](images/e8_shutdown_demo.png)
 
 | 檢查項目 | 結果 |
 |---|---|
 | 進行中的工作 | client 收到 `SHUTTING_DOWN`（而非連線被切斷） |
-| 從收到 SIGINT 到所有子行程回收 | 約 6 ms |
+| 從開始 shutdown 到 144 個子行程全部回收 | 約 10 ms（18:54:48.199 → 18:54:48.209） |
 | master exit code | 0 |
 | 殘留子行程 | 0 |
 | `/dev/shm/hashforge_shm` | 已刪除 |
 
+**(b) 壓測進行中按 Ctrl+C（題目要求的情境）**：左邊 `./hf_server -m 4`，右邊 `./hf_bench -t 50 -n 10 -d 22 -o results/e8_bench.csv`，壓測進行約 7 秒、已完成 29 筆工作時在 server 端按 Ctrl+C。
+
+![E8 壓測中按 Ctrl+C（1）](images/e8_shutdown_bench_1.webp)
+
+![E8 壓測中按 Ctrl+C（2）](images/e8_shutdown_bench_2.webp)
+
+| 檢查項目 | 結果 |
+|---|---|
+| 按下 Ctrl+C → 所有子行程回收 → shm 刪除 | 18:58:12.037 → 12.042 → 12.043（約 6 ms） |
+| bench 收到 `SHUTTING_DOWN` 的請求 | **100 筆**（`grep -c SHUTTING_DOWN results/e8_bench.csv`） |
+| 殘留子行程（`pgrep -c hf-`） | 0 |
+| `/dev/shm` 中的 `hashforge_shm` | 不存在 |
+
+bench 統計為「成功 29、其他錯誤 100、網路錯誤 50」，三者都是預期行為：
+
+1. 按下 Ctrl+C 時，50 條連線上**進行中的工作**全部收到 `SHUTTING_DOWN`（50 筆）。
+2. bench 不知道 server 正在關閉，每條連線再送一筆新工作，server 在關閉期間**拒絕新工作**並回覆 `SHUTTING_DOWN`（50 筆，合計 100 筆）。
+3. 之後 server 關閉連線，bench 再送時發現**連線已斷**（50 筆網路錯誤），重連失敗後結束。
+
+也就是說，**每個 client 都先收到明確的 `SHUTTING_DOWN` 回覆，連線才被關閉**，沒有任何請求被無聲丟棄。
+
 #### E9：崩潰重生（`make demo_e9`）
+
+![E9 崩潰重生](images/e9_respawn.png)
 
 | 步驟 | 結果 |
 |---|---|
-| `kill -9 hf-miner-0` | master 記錄「被 signal 9（Killed）終止」，礦工 #0 重生（剛出生不久，依節流規則延後 1 秒） |
-| `kill -9 hf-conn-0`（閒置中） | 連線 worker #0 立即重生 |
-| `kill -9` 正在處理工作的連線 worker | 引擎清理孤兒工作（`清理孤兒工作：slot 0（job 1…）`）；礦工停止計算（hashes/s = 0）；`active_conns` 由 master 修正回 0 |
+| `kill -9 hf-miner-0` | master 記錄「被 signal 9（Killed）終止」；礦工 #0 在 1 秒後重生（01.855 → 02.872），因為它剛出生不到 1 秒，觸發崩潰迴圈節流 |
+| `kill -9 hf-conn-0`（閒置中） | 連線 worker #0 立即重生（03.869 → 03.869） |
+| `kill -9` 正在處理工作的連線 worker | 引擎清理孤兒工作（`清理孤兒工作：slot 0（job 1，原 owner pid 695，狀態 1）`）；礦工停止計算（hashes/s = 0）；`active_conns` 由 master 修正回 0 |
 | 重生後送出新工作 | 登入、`SUBMIT_JOB difficulty 16` 成功，client 驗證通過 |
 
 **結論**：任何單一子行程崩潰都不會讓 server 停止服務，也不會留下佔用 CPU 的孤兒工作或錯誤的統計數字。
