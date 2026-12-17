@@ -130,8 +130,10 @@ demo_e9: hf_server tests/test_server
 	sh scripts/demo_respawn.sh
 
 # E1：需要 server 先在另一個終端機啟動（./hf_server）
+# difficulty 18、每個工作期限 60 秒：在核心數較少的機器上也能全部完成（difficulty 20 的過載結果見 DESIGN.md 2.6）
 test: hf_bench
-	./hf_bench -h 127.0.0.1 -p 9600 -t 100 -n 10 -d 20
+	@mkdir -p results
+	./hf_bench -h 127.0.0.1 -p 9600 -t 100 -n 10 -d 18 -T 60000 -s results/e1_summary.csv
 
 # E2：由 scripts/bench_scaling.sh 自動跑 1 / 2 / 4 / 8 礦工並輸出 CSV
 bench: all tests/test_engine
