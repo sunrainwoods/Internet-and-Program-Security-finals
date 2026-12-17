@@ -13,7 +13,183 @@ HashForge 採用 **Multi-Thread Client（`hf_bench` / `hf_client`）** 搭配 **
 
 ## 2. 協定、函式庫與 Client 設計（組員 A）
 
-> _（待組員 A 補上：`libhfcommon.so` 封裝、CRC32 / Challenge-Response / XOR 加密設計理由、`hf_bench` 壓測架構與 E1 / E5 / E6 / E10 實驗結果）_
+對應原始碼：`include/hf_net.h`／`hf_proto.h`／`hf_pow.h`／`hf_log.h`、`lib/*.c`（`libhfcommon.so`）、`client/session.c`、`client/hf_client.c`、`client/hf_bench.c`、`client/stats.c`、`tests/test_lib.c`。協定的完整規格（欄位、OpCode、狀態碼、封包範例）見 [`PROTOCOL.md`](PROTOCOL.md)。
+
+### 2.1 共用函式庫 `libhfcommon.so`
+
+| 模組 | 內容 | 使用者 |
+|---|---|---|
+| `hf_net` | `hf_listen`、`hf_connect`（可設逾時的 non-blocking connect）、`hf_send_all`、`hf_recv_exact`、`hf_set_timeout` | Client、Server |
+| `hf_proto` | `hf_send_msg`／`hf_recv_msg`（封包收送與驗證）、CRC32、XOR、所有 body 的 pack／unpack | Client、Server |
+| `hf_pow` | `hf_pow_hash`、`hf_pow_check`、`hf_auth_proof`、`hf_random_bytes`（SHA-256 使用 OpenSSL `libcrypto`）| 礦工挖礦、Client 驗證答案、雙方登入 |
+| `hf_log` | `[時間][pid][tid][等級][標籤]` 格式的 log | 所有 process |
+
+選擇**動態函式庫（.so）**而不是靜態函式庫：Client 和 Server 共用同一份機器碼，修改函式庫後只需重新編譯 `.so`。執行檔以 `-Wl,-rpath,'$ORIGIN'` 連結，放在專案根目錄就能直接執行，不需要設定 `LD_LIBRARY_PATH`。
+
+`hf_pow` 放在共用函式庫裡有實際的理由：Server 的礦工用它挖礦、Client 用**同一份程式碼**重算 hash 驗證答案；登入的 `proof = SHA256(challenge ‖ password)` 也由雙方呼叫同一個 `hf_auth_proof()` 計算，避免兩邊實作不一致。
+
+幾個實作上的細節：
+
+| 問題 | 做法 |
+|---|---|
+| TCP 是位元組串流，一次 `recv` 可能只拿到部分資料 | `hf_recv_exact` 迴圈讀滿指定長度；`EINTR` 重試；`recv` 回傳 0 判定對方關閉 |
+| 對方斷線時 `send` 會觸發 `SIGPIPE`，預設會終止整個 process | 一律使用 `send(..., MSG_NOSIGNAL)`，改為回傳 `HF_ERR_CLOSED` |
+| 多個 process／thread 同時寫 log，輸出互相交錯 | 先用 `vsnprintf` 組好整行，再用一次 `write()` 寫出（小於 `PIPE_BUF` 的寫入不會交錯）|
+| 不同 CPU 的 byte order 不同 | 所有欄位以 `put_u16/u32/u64`、`get_*` 逐欄位轉成 big-endian，不直接 `memcpy` struct（struct 有 padding）|
+| CRC32 查表在多執行緒下的初始化 | 以 `pthread_once` 只建表一次 |
+
+### 2.2 協定設計重點
+
+Header 固定 20 bytes：`length(4) | magic(2) | version(1) | flags(1) | opcode(2) | status(2) | req_id(4) | CRC32(4)`。
+
+- **length 放在最前面**：接收端先讀 4 bytes 就知道整個封包多長，解決 TCP 黏包／拆包問題。
+- **回應 opcode = 請求 opcode | `0x8000`**、**`req_id` 原樣回傳**：Client 能確認收到的回應確實對應自己的請求。
+- **錯誤分兩類處理**（`hf_recv_msg` 的回傳值）：
+  - CRC 錯誤、magic／version 錯誤：整個封包**已經讀完**，下一個封包的起點仍然確定，連線可以繼續使用（Server 累積 3 次才斷線）。
+  - `length` 不合法（`HF_ERR_BAD_LEN`）：無法判斷下一個封包從哪裡開始，連線已經失去同步，回覆 `BAD_HEADER` 後**立即關閉**。
+
+### 2.3 安全性設計
+
+| 機制 | 防範的問題 | 設計理由 |
+|---|---|---|
+| **CRC32 checksum** | 傳輸錯誤、封包被竄改 | 涵蓋整個封包（含 header），計算時 checksum 欄位填 0；計算的是加密後、實際在網路上傳送的 bytes，接收端驗證時不需要先解密 |
+| **Challenge-response 登入** | 密碼被竊聽、重放攻擊 | 密碼本身從不在網路上傳送；Server 每次產生 16 bytes 的新亂數 challenge，錄下的 proof 無法在下一次登入重複使用 |
+| **帳號不存在與密碼錯誤回覆相同** | 帳號列舉 | 兩種情況都回 `AUTH_FAILED`，攻擊者無法藉此判斷哪些帳號存在（E6）|
+| **XOR 加密（選用，`hf_client -x`）** | 明文傳輸 | `flags` bit0 標示；送出時加密 body 的**副本**，不改動呼叫者的資料。XOR 只能避免一眼看出明文，並非真正的加密 |
+| **先檢查 length 再配置記憶體** | 惡意 client 填入巨大 length，讓 server 配置大量記憶體 | `length` 不在 20–65536 之間就直接拒絕，完全不呼叫 `malloc` |
+| **整個封包共用一個讀取期限** | Slowloris（每隔一段時間送 1 byte，長期佔住連線 worker）| `hf_recv_exact` 在開始時以 `CLOCK_MONOTONIC` 算出期限，不因收到部分資料而重新計時 |
+| **username 字元限制** | 利用 `:` 或換行混淆 `users.txt` 的解析 | 只接受 1–32 個可見 ASCII 字元，且不可含 `:` |
+
+### 2.4 Client 架構
+
+**`client/session.c`：共用的連線封裝**
+`hf_client` 和 `hf_bench` 共用連線、登入（HELLO → CHALLENGE → PROOF → OK）、請求與重連的邏輯。每個請求帶遞增的 `req_id`，收到 `req_id` 不符的封包會丟棄；`SUBMIT_JOB` 的等待時間設為「工作期限 + 2 秒網路餘裕」，避免 server 剛好在期限回覆 `TIMEOUT` 時 client 先放棄等待。
+
+**`hf_client`：Heartbeat 與自動重連（E10）**
+
+```
+主執行緒：讀取指令 ──┐
+                      ├─ 共用一條連線，以 mutex 保護（一問一答不可交錯）
+Heartbeat 執行緒 ────┘   閒置超過 N 秒送 PING；PING 失敗 → 自動重連
+```
+
+- **指數退避（exponential backoff）**：重連失敗後等待 1、2、4、8 秒（上限 8 秒）再試。server 剛重啟、還沒準備好時，不會被大量重連請求淹沒。
+- **可中斷**：等待期間每 0.1 秒檢查一次結束旗標，使用者輸入 `quit` 或按 Ctrl+C 時能在 0.1 秒內結束（SIGINT handler 只設旗標，符合 async-signal-safe 的要求）。
+- 重新登入被拒（`AUTH_FAILED`）時停止重連，避免以錯誤密碼無限重試。
+- Heartbeat 間隔預設 20 秒，小於 server 的閒置斷線時間（60 秒）。
+
+**`hf_bench`：壓力測試（E1）**
+
+| 設計 | 理由 |
+|---|---|
+| 每個 thread 一條 TCP 連線 | 真正產生 N 條並行連線，而不是共用連線排隊 |
+| `pthread_barrier`：所有 thread 都連線、登入完成後才同時開始送工作 | 確保量測期間真的有 N 條並行連線；登入時間不計入 latency |
+| 每個 thread 只寫自己的結果陣列，全部 `join` 之後才合併 | 量測期間完全不需要上鎖，不會因為統計本身拉高 latency |
+| 以 `CLOCK_MONOTONIC` 計時 | 不受系統時間調整影響 |
+| 百分位數用 nearest-rank 法 | 排序後取第 ⌈p/100 × n⌉ 筆，結果一定是實際量到的值 |
+| 每筆回應都在 client 端重算 SHA-256 | 不信任 server：確認回傳的 hash 正確，且前 difficulty bit 為 0 |
+
+### 2.5 函式庫測試
+
+`make unittest` 共 52 項測試，全部通過；另外以 AddressSanitizer 與 UndefinedBehaviorSanitizer 執行，沒有記憶體錯誤或 memory leak。涵蓋的情境包含：
+
+- CRC32 與 SHA-256 的標準測試值（`"123456789"` → `0xCBF43926`、`SHA256("abc")`）
+- 資料分 3 次到達仍能讀滿、200 ms 逾時的實際等待時間、對方送一半就斷線
+- 對已關閉的連線送資料不會被 `SIGPIPE` 終止
+- 改壞 1 byte → `BAD_CHECKSUM`，且**下一個封包仍能正確讀到**
+- `length = 2 GB` → 立即回傳 `HF_ERR_BAD_LEN`，不配置記憶體
+- 最大 body（65,516 bytes）完整收送、XOR 加密後封包中找不到明文
+
+### 2.6 實驗結果（E1、E5、E6、E10）
+
+測試環境：WSL2 Ubuntu 24.04；server 使用預設值（16 個礦工、128 個連線 worker），所有指令皆在同一台機器上執行。
+
+#### E1：100 條並行連線壓力測試
+
+指令：`./hf_bench -t 100 -n 10 -d <difficulty> -s results/e1_summary.csv`（100 threads，每個 thread 依序送出 10 個工作，每個工作期限 30 秒）。
+
+![E1 壓力測試（difficulty 18）](images/e1_bench_d18.png)
+
+| 項目 | difficulty 18 | difficulty 20（過載測試）|
+|---|---:|---:|
+| 並行連線（登入成功）| 100（100）| 100（100）|
+| 總請求 | 1,000 | 1,000 |
+| 成功 | **1,000** | 930 |
+| 逾時（`TIMEOUT`）| 0 | 70 |
+| Client 驗證失敗 | **0** | **0** |
+| 網路錯誤 | 0 | 0 |
+| 總耗時 | 29.89 秒 | 126.37 秒 |
+| Throughput | **33.46 jobs/s** | 7.36 jobs/s |
+| 有效 hash rate | 8.69 M hashes/s | 6.03 M hashes/s |
+| Latency min / avg | 12.6 / 2,552.3 ms | 15.9 / 9,122.2 ms |
+| Latency p50 / p95 / p99 | 1,587.2 / 6,894.9 / 8,623.5 ms | 8,106.3 / 25,365.4 / 28,147.3 ms |
+| Latency max | 13,267.9 ms | 29,675.8 ms |
+
+**觀察與分析**：
+
+- **difficulty 18：100 條連線全部登入，1,000 個工作全部成功，client 端重算 SHA-256 全部驗證通過**，證明 server 能穩定承受 100 條並行連線。
+- **Latency 主要來自排隊，不是網路**：最小值只有 12.6 ms（工作剛好很快解出），但平均 2.6 秒。原因是 100 個工作同時分享 16 個礦工的算力；加上 PoW 的運算量本身是隨機的（期望值 2^difficulty 次，但每次實際需要的次數差異很大），所以 latency 分布有明顯的長尾（p99 是 p50 的 5.4 倍）。
+- **difficulty 20 是刻意的過載測試**：運算量是 difficulty 18 的 4 倍，100 個工作同時排隊時，平均每個工作要等 9 秒以上，運氣差的工作會超過 30 秒期限。結果有 70 個工作逾時，但：
+  - 逾時的工作都**準時在 30 秒收到 `TIMEOUT`**（最大 latency 29.68 秒，緊貼期限），不是連線被切斷；
+  - **網路錯誤 0、client 驗證失敗 0**，server 在過載下沒有崩潰，也沒有回傳錯誤的答案；
+  - 逾時後連線仍然正常，bench 接著送下一個工作，最後全部以 `BYE` 正常結束。
+
+![E1 過載測試（difficulty 20）：70 個工作在 30 秒期限收到 TIMEOUT，網路錯誤與驗證失敗皆為 0](images/e1_bench_d20_overload.png)
+- **有效 hash rate 低於 server 的原始算力**：bench 只累計「成功解出的工作」的 `hashes_tried`，不包含逾時工作已經算過的部分，也不包含工作解出後其他礦工到下一個檢查點前多算的尾數。E7 顯示 16 個礦工全速計算時約為 21 M hashes/s，因此 8.69 M hashes/s 代表的是「有轉換成答案」的算力。
+
+#### E5：Integrity Check（CRC32）
+
+指令：`./hf_client corrupt`。Client 手動組出一個 PING 封包，算好 CRC32 後**故意改壞 1 個 bit**，連續送出 3 次：
+
+![E5 壞 checksum](images/e5_corrupt.png)
+
+```text
+第 1 個壞封包 → BAD_CHECKSUM
+第 2 個壞封包 → BAD_CHECKSUM
+第 3 個壞封包 → BAD_CHECKSUM
+之後送 PING → 連線已被關閉（server 已主動斷線）
+```
+
+Server log（節錄，省略日期與 pid）：
+
+```text
+[20:13:29.543][WARN ][conn-74] 收到錯誤封包：BAD_CHECKSUM（第 1 次）
+[20:13:29.543][WARN ][conn-74] 收到錯誤封包：BAD_CHECKSUM（第 2 次）
+[20:13:29.543][WARN ][conn-74] 收到錯誤封包：BAD_CHECKSUM（第 3 次）
+[20:13:29.543][WARN ][conn-74] 錯誤封包累積 3 次，斷線
+```
+
+**結論**：被改壞的封包都被偵測並拒絕，server 每次都帶著原本的 `req_id` 回覆 `BAD_CHECKSUM`；前兩次之後連線仍可使用（壞封包已完整讀完，沒有失去同步），累積 3 次後 server 主動斷線，防止惡意 client 持續送垃圾資料。
+
+#### E6：Authentication
+
+指令：`./hf_client -P wrong stats`、`./hf_client -u nobody -P x stats`、`./hf_client -n submit 10 abc`。
+
+![E6 登入驗證](images/e6_auth.png)
+
+| 情境 | Client 收到 | Server log |
+|---|---|---|
+| 帳號存在、密碼錯誤（alice / wrong）| `AUTH_FAILED` | `使用者 "alice" 登入失敗（第 1 次）` |
+| 帳號不存在（nobody）| `AUTH_FAILED` | `使用者 "nobody" 登入失敗（第 1 次）` |
+| 未登入就送 `SUBMIT_JOB` | `NOT_AUTHENTICATED`（0.1 ms）| — |
+
+**結論**：未通過 challenge-response 驗證的連線無法使用需要登入的功能。帳號不存在和密碼錯誤得到**完全相同**的回覆，攻擊者無法藉由回覆差異列舉帳號；同一連線登入失敗 3 次 server 就會斷線（`make servertest` 驗證）。
+
+#### E10：Heartbeat 與自動重連
+
+左邊終端機執行 server，右邊執行 `./hf_client -b 2`（每 2 秒閒置時送 PING）；在 server 端按 Ctrl+C，約 13 秒後重新啟動 server。
+
+![E10 自動重連](images/e10_reconnect.png)
+
+| 時間 | 事件 |
+|---|---|
+| 20:15:03.705 | Server 收到 Ctrl+C，開始 graceful shutdown；0.5 秒內回收 144 個子行程並刪除 shared memory |
+| 20:15:05.302 | Client 的 heartbeat PING 失敗，偵測到斷線，開始自動重連 |
+| 05.302 → 06.314 → 08.377 → 12.474 | 第 1–4 次重連失敗（`Connection refused`），等待時間依指數退避為 1、2、4、8 秒 |
+| 20:15:16.704 | Server 重新啟動 |
+| 20:15:20.647 | Client 第 5 次重連成功，並**自動重新登入**（新 session）|
+
+**結論**：Client 在 server 消失後 2 秒內（一個 heartbeat 週期）就偵測到斷線，並以指數退避持續重試；server 恢復後，client 在下一次重試時自動完成重新連線與登入，使用者不需要手動重新啟動 client。
 
 ---
 
