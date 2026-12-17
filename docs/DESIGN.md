@@ -19,7 +19,132 @@ HashForge 採用 **Multi-Thread Client（`hf_bench` / `hf_client`）** 搭配 **
 
 ## 3. Server 架構與可靠性設計（組員 B）
 
-> _（待組員 B 補上：Master-Worker prefork 架構、Signal 處理、Graceful Shutdown、Timeout、SIGCHLD 崩潰重生、孤兒工作清理串接與 E7 / E8 / E9 實驗結果）_
+對應原始碼：`server/main.c`（master）、`server/conn_worker.c`（連線 worker）、`server/signals.c`、`server/server.h`、`tests/test_server.c`、`scripts/demo_timeout.sh`／`demo_shutdown.sh`／`demo_respawn.sh`。
+
+### 3.1 行程架構（Prefork）
+
+```
+hf_server (master)                         ── 不處理任何連線，只負責管理
+├── shm_create("/hashforge_shm")           ── 在 fork 之前建立，子行程直接繼承 mapping
+├── hf_listen(port) → listen fd            ── 在 fork 之前建立，所有連線 worker 共用
+├── hf-miner-0 … hf-miner-(M-1)            ── 礦工（C 的 miner_main），預設 M = CPU 核心數
+└── hf-conn-0  … hf-conn-(N-1)             ── 連線 worker，預設 N = 128，各自對同一個 listen fd 呼叫 accept4()
+```
+
+- **為什麼用 prefork 而不是「每條連線 fork 一次」**：fork 的成本在啟動時一次付清，連線進來時不需要 fork；workers 共用同一個 listen fd，由 kernel 決定由誰 `accept()`，不需要 master 轉送 fd。
+- **一個 worker 同一時間只服務一條連線**：`SUBMIT_JOB` 會在 `engine_wait()` 阻塞直到工作結束，程式流程維持「一問一答」的簡單同步寫法；並行度由 worker 數量 N 決定（`-w` 可調，上限 128）。E1 的 100 條並行連線即由 100 個以上的 worker 同時服務。
+- **一個 worker 崩潰只影響一條連線**：行程之間記憶體隔離，worker 被 `kill -9` 時只有它手上那條連線斷線，master 隨即重生（見 3.5）。
+- **行程命名**：子行程以 `prctl(PR_SET_NAME)` 命名為 `hf-conn-N`／`hf-miner-N`，`ps`、`pgrep -x hf-miner-0` 可直接找到特定子行程，demo 腳本也靠這個名稱指定要 kill 的對象。
+
+### 3.2 連線 worker 與登入流程
+
+每條連線的處理流程（`serve_client()`）：
+
+1. `accept4(SOCK_CLOEXEC)` → 設定 `TCP_NODELAY`（小封包一問一答，關閉 Nagle）與 5 秒 send 逾時。
+2. **Challenge-Response 登入**：`LOGIN_HELLO(username)` → server 回 16 bytes 隨機 challenge → client 回 `SHA256(challenge ‖ password)` → server 以**常數時間比較**驗證，成功回 `LOGIN_OK(session_id)`。
+   - 密碼不會出現在網路上；challenge 每次重新產生且**只能用一次**，攔截到的 proof 無法重放。
+   - **帳號不存在時仍回一個 challenge**，最後同樣回 `AUTH_FAILED`，攻擊者無法藉此判斷帳號是否存在。
+   - 同一條連線登入失敗 3 次即斷線，防止暴力猜密碼。
+3. 未登入時只接受 `LOGIN_*`、`PING`，其他請求回 `NOT_AUTHENTICATED`。
+4. 協定錯誤（CRC32 錯誤、header 不合法）回對應的錯誤狀態碼並保留原 `req_id`；累積 3 次斷線（E5）。
+5. 收到 `BYE` 或 client 斷線後關閉 fd，回到 `accept()` 等下一條連線。
+
+統計欄位分工：`total_requests`、`active_conns` 由連線 worker 維護；`jobs_solved`、`jobs_timeout`、`total_hashes` 由引擎（C）維護。
+
+### 3.3 Timeout 設計
+
+| 期限 | 預設 | 作用 | 觸發後 |
+|---|---:|---|---|
+| 登入期限 | 10 秒 | 連上後必須在期限內完成登入，避免只連線不登入的連線佔住 worker | 斷線 |
+| 閒置期限 | 60 秒 | 已登入但完全不送封包；client 以 heartbeat `PING` 維持連線（E10） | 斷線 |
+| 封包期限 | 5 秒 | 封包開始傳送後必須在期限內傳完，防止 slowloris 式「慢慢送」攻擊 | 斷線 |
+| 工作期限 | 30 秒（client 可指定，上限 600 秒） | `SUBMIT_JOB` 的 PoW 工作在期限內沒解出 | 回 `TIMEOUT`，並請引擎讓礦工停手（E7） |
+
+等待時一律以 `poll()` 分成 **500 ms 的小段**，每段之間檢查 `shutting_down`；因此即使 worker 正在等 client 送下一個封包，關閉時也能在 0.5 秒內反應。
+
+### 3.4 Signal 處理
+
+原則：**signal handler 只設定 `volatile sig_atomic_t` 旗標**，不呼叫 `printf`、`hf_log`、`malloc` 等非 async-signal-safe 函式；實際處理都在主迴圈中進行。
+
+| Signal | Master | 子行程 |
+|---|---|---|
+| `SIGINT` | 計數（第 1 次 graceful shutdown，第 2 次強制結束） | **忽略** |
+| `SIGTERM` | 同 `SIGINT` | 設旗標 → 結束主迴圈 |
+| `SIGCHLD` | 設旗標（`SA_NOCLDSTOP`），主迴圈 `waitpid(WNOHANG)` 回收 | 預設 |
+| `SIGPIPE` | 忽略（改由 `send()` 回傳 `EPIPE` 處理） | 忽略 |
+
+- **為什麼子行程忽略 `SIGINT`**：在終端機按 Ctrl+C 時，kernel 會把 `SIGINT` 送給整個 process group。若每個子行程各自結束，master 就無法控制關閉順序（例如礦工先死、連線 worker 還在等結果）。因此子行程忽略 `SIGINT`，**由 master 統一指揮**。
+- **不設 `SA_RESTART`**：讓 master 的 `nanosleep()`、子行程阻塞中的 `accept()` 被 signal 打斷並回傳 `EINTR`，立刻回到迴圈開頭檢查旗標。
+- **避免「檢查完旗標、還沒進 `accept()` 就收到 signal」的競爭**：listen fd 設定 1 秒 `SO_RCVTIMEO`，`accept()` 最慢 1 秒也會醒來重新檢查 `shutting_down`，不會永遠睡著。
+
+### 3.5 SIGCHLD 崩潰重生與孤兒資源清理
+
+Master 主迴圈每 200 ms（或被 `SIGCHLD` 打斷時）以 `waitpid(-1, WNOHANG)` 回收所有結束的子行程，依 pid 找出它的角色與編號後：
+
+1. **記錄原因**：`exit code` 或被哪個 signal 終止。
+2. **連線 worker 專屬的清理**（必須在 `waitpid` 之後、重生之前，pid 才不會被新行程重用）：
+   - **孤兒工作**：worker 可能死在 `engine_submit()` 之後、`engine_release()` 之前，該工作再也沒有人會等。master 呼叫 C 提供的 `engine_cleanup_owner(pid)`，依 `owner_pid` 釋放格子並讓礦工停手。
+   - **連線數修正**：被 `kill -9` 的 worker 來不及執行 `active_conns--`。master 在 fork 前用 `mmap(MAP_SHARED | MAP_ANONYMOUS)` 建立 B 自用的「worker 是否正在服務連線」旗標陣列；worker 在同一把 `stats.lock` 內同時修改 `active_conns` 與自己的旗標，master 回收時若發現旗標為 1 就代為減回。此設計**不需要修改小組共用的 `hf_shm_t`**。
+3. **重生**：在同一個編號重新 fork。若子行程出生**不到 1 秒**就死掉，延後 1 秒才重生，避免程式有 bug 時陷入瘋狂 fork 的崩潰迴圈（crash loop）。
+
+若子行程是在持有 shared memory 的 mutex 時被殺，下一個上鎖者會收到 `EOWNERDEAD` 並呼叫 `pthread_mutex_consistent()` 恢復（見 4.3），master 自己存取 `stats.lock`、`table_lock` 時也同樣處理。
+
+### 3.6 Graceful Shutdown
+
+收到第一次 `SIGINT`／`SIGTERM` 後，master 依序執行：
+
+```
+1. shm->shutting_down = 1（加 memory barrier）
+      ├─ 連線 worker：新請求一律回 SHUTTING_DOWN（BYE 除外）
+      └─ engine_wait()：進行中的工作在約 1 秒內回傳 SHUTTING_DOWN，client 收到明確的回覆而不是斷線
+2. broadcast work_cv（保險：叫醒任何還在等待的礦工）
+3. SIGTERM 給所有子行程：讓阻塞在 accept() 的 worker 立刻醒來
+4. 等待回收所有子行程
+      └─ 超過 10 秒，或使用者再按一次 Ctrl+C → 對剩下的子行程送 SIGKILL
+5. close(listen fd)、shm_destroy()：只有 master 負責刪除 /hashforge_shm
+```
+
+這個順序保證：**進行中的 client 一定先收到回覆、再看到連線關閉**；所有子行程都被回收，不留下 zombie；shared memory 一定被刪除，下次啟動不會因為 `O_EXCL` 而失敗。
+
+### 3.7 實驗結果（E7、E8、E9）
+
+測試環境：WSL2 Ubuntu 24.04，16 個礦工、128 個連線 worker（預設值）。三個實驗都有自動化腳本，輸出 `PASS`／`FAIL`，log 存在 `results/`。
+
+#### E7：工作逾時（`make demo_e7`）
+
+送出 `difficulty = 32`（期望約需 2³² 次雜湊，幾乎不可能在期限內解出）、`timeout = 3000 ms` 的工作：
+
+| 時間點 | master 每秒統計（hashes/s） | 說明 |
+|---|---:|---|
+| 工作進行中 | 33.69 M → 34.10 M | 16 個礦工全速計算 |
+| 3.00 秒 | — | client 收到 `TIMEOUT` |
+| 逾時後 1 秒內 | 32.30 M（該秒內大部分時間仍在計算） | 礦工於下一個檢查點（每 4096 次）發現工作已逾時 |
+| 逾時後 2 秒 | **0.00 M** | 所有礦工已停手 |
+
+**結論**：逾時判定精準（3.00 秒），且逾時的工作不會繼續浪費 CPU。
+
+#### E8：Graceful Shutdown（`make demo_e8`）
+
+server 有 144 個子行程（128 連線 worker + 16 礦工），送出一個 `difficulty = 31` 的工作，2 秒後對 master 送 `SIGINT`：
+
+| 檢查項目 | 結果 |
+|---|---|
+| 進行中的工作 | client 收到 `SHUTTING_DOWN`（而非連線被切斷） |
+| 從收到 SIGINT 到所有子行程回收 | 約 6 ms |
+| master exit code | 0 |
+| 殘留子行程 | 0 |
+| `/dev/shm/hashforge_shm` | 已刪除 |
+
+#### E9：崩潰重生（`make demo_e9`）
+
+| 步驟 | 結果 |
+|---|---|
+| `kill -9 hf-miner-0` | master 記錄「被 signal 9（Killed）終止」，礦工 #0 重生（剛出生不久，依節流規則延後 1 秒） |
+| `kill -9 hf-conn-0`（閒置中） | 連線 worker #0 立即重生 |
+| `kill -9` 正在處理工作的連線 worker | 引擎清理孤兒工作（`清理孤兒工作：slot 0（job 1…）`）；礦工停止計算（hashes/s = 0）；`active_conns` 由 master 修正回 0 |
+| 重生後送出新工作 | 登入、`SUBMIT_JOB difficulty 16` 成功，client 驗證通過 |
+
+**結論**：任何單一子行程崩潰都不會讓 server 停止服務，也不會留下佔用 CPU 的孤兒工作或錯誤的統計數字。
 
 ---
 
