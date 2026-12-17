@@ -285,15 +285,17 @@ static inline void hf_robust_lock(pthread_mutex_t *m)
 
 | 礦工數（`-m`） | 完成工作數 | 總耗時（ms） | Throughput（jobs/s） | Hash Rate（M hashes/s） | Job 加速比 | Hash 加速比 |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 12 | 3,657 | 3.28 | 3.14 | 1.00× | 1.00× |
-| 2 | 12 | 1,982 | 6.05 | 5.93 | 1.84× | 1.89× |
-| 4 | 12 | 1,245 | 9.64 | 10.05 | 2.94× | 3.20× |
-| 8 | 12 | 871 | 13.78 | 15.08 | 4.20× | 4.80× |
+| 1 | 12 | 3,573 | 3.36 | 3.22 | 1.00× | 1.00× |
+| 2 | 12 | 1,878 | 6.39 | 6.25 | 1.90× | 1.94× |
+| 4 | 12 | 1,131 | 10.61 | 11.04 | 3.16× | 3.43× |
+| 8 | 12 | 775 | 15.48 | 17.05 | 4.61× | 5.30× |
 
 ![E2 Multi-Miner Scaling](images/e2_scaling.png)
 
+![E2 執行截圖](images/e2_bench.png)
+
 **觀察與分析**：
-- 礦工從 1 增加到 8 時，總算力由 **3.14 M hashes/s 提升至 15.08 M hashes/s（4.80× 加速）**，完成 12 筆工作的時間由 3.66 秒縮短至 0.87 秒（4.20× 加速），證明「計算 SHA-256 時不持鎖」的架構能有效發揮多核心平行效能。
+- 礦工從 1 增加到 8 時，總算力由 **3.22 M hashes/s 提升至 17.05 M hashes/s（5.30× 加速）**，完成 12 筆工作的時間由 3.57 秒縮短至 0.78 秒（4.61× 加速），證明「計算 SHA-256 時不持鎖」的架構能有效發揮多核心平行效能。
 - 加速比低於理想線性（8×）的原因包含：① 每次工作收尾時，其餘礦工在達到 4,096 次檢查點前會多算一小段尾數（Amdahl's Law 與收尾浪費）；② CPU 實體核心數與超執行緒（SMT）競爭以及 Turbo Boost 隨多核負載降頻。
 
 ---
@@ -310,32 +312,20 @@ static inline void hf_robust_lock(pthread_mutex_t *m)
 
 | 版本 | 完成工作數 | `job_hashes_tried` | `total_hashes` | 重複領取 nonce 區段 |
 |---|---:|---:|---:|---|
-| **SAFE（有 `job.lock`）** | 6 / 6 | 5,818,985 | 5,892,713 | 受互斥鎖保護，不可能重複 |
-| **UNSAFE（`-DHF_UNSAFE`）** | 6 / 6 | 6,121,948 | 6,175,196 | **偵測到 18 次重複領取** |
+| **SAFE（有 `job.lock`）** | 6 / 6 | 5,790,313 | 5,859,945 | 受互斥鎖保護，不可能重複 |
+| **UNSAFE（`-DHF_UNSAFE`）** | 6 / 6 | 7,260,777 | 7,334,505 | **偵測到 17 次重複領取** |
 
-UNSAFE 版本實測 log 節錄（`results/e3_unsafe.log`）：
-```text
-[WARN ][miner-1] [UNSAFE][DUP-CHUNK] job 1 miner #1 重複領取 nonce 區段 [65536, 131072)（目前 next_nonce=131072）
-[WARN ][miner-2] [UNSAFE][DUP-CHUNK] job 1 miner #2 重複領取 nonce 區段 [65536, 131072)（目前 next_nonce=131072）
-[WARN ][miner-1] [UNSAFE][DUP-CHUNK] job 2 miner #1 重複領取 nonce 區段 [0, 65536)（目前 next_nonce=65536）
-[WARN ][miner-3] [UNSAFE][DUP-CHUNK] job 2 miner #3 重複領取 nonce 區段 [0, 65536)（目前 next_nonce=65536）
-```
+![E3 執行截圖](images/e3_unsafe.png)
 
-**結論**：移除 `job.lock` 後，多位礦工會同時讀到相同的 `next_nonce`，導致多個核心重複計算同一段 `[start, start + 65536)` 雜湊區間，直接浪費算力並拖累吞吐量。
+**結論**：移除 `job.lock` 後，多位礦工會同時讀到相同的 `next_nonce`，導致多個核心重複計算同一段 `[start, start + 65536)` 雜湊區間（總雜湊次數多出約 25.2%），直接浪費算力並拖累吞吐量。
 
 #### E4：臨界區 #2（宣告得標）對照（4 礦工，20 筆，difficulty = 8）
 
 | 版本 | 實際提交並完成 | `stats.jobs_solved` 統計值 | 重複得標（`DOUBLE-WINNER`） |
 |---|---:|---:|---|
 | **SAFE（有 `job.lock`）** | 20 / 20 | **20**（精準一致） | 受互斥鎖保護，保證單一得標者 |
-| **UNSAFE（`-DHF_UNSAFE`）** | 20 / 20 | **35**（異常多計 15 筆！） | **偵測到 15 次重複得標** |
+| **UNSAFE（`-DHF_UNSAFE`）** | 20 / 20 | **29**（異常多計 9 筆！） | **偵測到 9 次重複得標** |
 
-UNSAFE 版本實測 log 節錄（`results/e4_unsafe.log`）：
-```text
-[WARN ][miner-2] [UNSAFE][DOUBLE-WINNER] job 1 已有得標者 miner #3，但 miner #2 也宣告得標（nonce=256）
-[WARN ][miner-0] [UNSAFE][DOUBLE-WINNER] job 1 已有得標者 miner #3，但 miner #0 也宣告得標（nonce=65837）
-[WARN ][miner-1] [UNSAFE][DOUBLE-WINNER] job 2 已有得標者 miner #3，但 miner #1 也宣告得標（nonce=66356）
-[WARN ][miner-2] [UNSAFE][DOUBLE-WINNER] job 2 已有得標者 miner #3，但 miner #2 也宣告得標（nonce=131301）
-```
+![E4 執行截圖](images/e4_unsafe.png)
 
-**結論**：在低難度下多位礦工會幾乎同時找到不同合格 nonce；若沒有 `job.lock` 保護 `if (job->state == JOB_RUNNING)` → `job->state = JOB_SOLVED` 的 check-then-act，會導致多位礦工重複宣告得標、互相覆蓋 `job->nonce`／`job->hash`／`job->winner`，並造成全域統計 `stats.jobs_solved` 嚴重失真（20 筆工作被計為 35 筆）與重複 `sem_post`。
+**結論**：在低難度下多位礦工會幾乎同時找到不同合格 nonce；若沒有 `job.lock` 保護 `if (job->state == JOB_RUNNING)` → `job->state = JOB_SOLVED` 的 check-then-act，會導致多位礦工重複宣告得標、互相覆蓋 `job->nonce`／`job->hash`／`job->winner`，並造成全域統計 `stats.jobs_solved` 嚴重失真（20 筆工作被計為 29 筆）與重複 `sem_post`。
