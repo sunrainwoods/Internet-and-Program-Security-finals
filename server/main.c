@@ -231,7 +231,12 @@ static int reap_children(int stopping)
         /* 連線 worker 可能死在 engine_submit 之後、engine_release 之前：
          * 它的工作沒人會再等，請引擎釋放格子並讓礦工停手。
          * 必須在 waitpid 之後、重生之前呼叫，pid 才不會被新的 process 重複使用。 */
-        if (role == HF_ROLE_CONN) engine_cleanup_owner(pid);
+        if (role == HF_ROLE_CONN) {
+            engine_cleanup_owner(pid);
+            /* 它死前若正在服務連線，來不及把 active_conns 減回去，由 master 代為修正 */
+            if (hf_conn_slot_reclaim(g_shm, id))
+                hf_log(HF_LOG_INFO, "連線 worker #%d 死前持有 1 條連線，active_conns 已修正", id);
+        }
     }
     return reaped;
 }
@@ -353,6 +358,7 @@ int main(int argc, char **argv)
     hf_log_init("master", g_cfg.log_level);
 
     if (hf_users_load(g_cfg.users_path) < 0) return 1;
+    if (hf_conn_slots_init(g_cfg.num_conn_workers) < 0) return 1;
     if (hf_signals_master() < 0) return 1;
 
     g_listen_fd = hf_listen(g_cfg.port, HF_LISTEN_BACKLOG);
