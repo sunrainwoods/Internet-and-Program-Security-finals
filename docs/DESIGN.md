@@ -208,7 +208,7 @@ hf_server (master)                         ── 不處理任何連線，只負
 ```
 
 - **為什麼用 prefork 而不是「每條連線 fork 一次」**：fork 的成本在啟動時一次付清，連線進來時不需要 fork；workers 共用同一個 listen fd，由 kernel 決定由誰 `accept()`，不需要 master 轉送 fd。
-- **一個 worker 同一時間只服務一條連線**：`SUBMIT_JOB` 會在 `engine_wait()` 阻塞直到工作結束，程式流程維持「一問一答」的簡單同步寫法；並行度由 worker 數量 N 決定（`-w` 可調，上限 128）。E1 的 100 條並行連線即由 100 個以上的 worker 同時服務。
+- **一個 worker 同一時間只服務一條連線**：`SUBMIT_JOB` 會在 `engine_wait()` 阻塞直到工作結束，程式流程維持「一問一答」的簡單同步寫法；並行度由 worker 數量 N 決定（`-w` 可調，預設 128，上限 512，即 `MAX_CONN_WK`）。E1 的 100 條並行連線即由 100 個以上的 worker 同時服務。
 - **一個 worker 崩潰只影響一條連線**：行程之間記憶體隔離，worker 被 `kill -9` 時只有它手上那條連線斷線，master 隨即重生（見 3.5）。
 - **行程命名**：子行程以 `prctl(PR_SET_NAME)` 命名為 `hf-conn-N`／`hf-miner-N`，`ps`、`pgrep -x hf-miner-0` 可直接找到特定子行程，demo 腳本也靠這個名稱指定要 kill 的對象。
 
